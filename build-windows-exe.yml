@@ -1,0 +1,2071 @@
+name: Build ExcelTemplateStudio (All Windows Versions)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-windows-modern-x64:
+    name: Windows 10/11 (64-bit x64 - PySide6)
+    runs-on: windows-latest
+    steps:
+      - name: Set up Python 3.11 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: 'x64'
+
+      - name: Write standalone app and modern requirements
+        shell: pwsh
+        run: |
+          @'
+          PySide6>=6.7.0,<6.9.0
+          openpyxl>=3.1.2,<3.2.0
+          xlrd==1.2.0
+          xlwt==1.3.0
+          Pillow>=10.0.0
+          pyinstaller>=6.6.0
+          '@ | Set-Content -Path "requirements-modern.txt" -Encoding UTF8
+
+          @'
+          import copy
+          import datetime
+          import json
+          import re
+          import shutil
+          import sqlite3
+          import sys
+          from io import BytesIO
+          from pathlib import Path
+          from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+          import openpyxl
+          from openpyxl.cell.cell import MergedCell
+          from openpyxl.drawing.image import Image as XLImage
+          from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+          from openpyxl.utils import get_column_letter
+          from openpyxl.worksheet.worksheet import Worksheet
+          import xlrd
+          import xlwt
+
+          # Dual Qt6 (PySide6 - Win 10/11) & Qt5 (PySide2 - Win 7 SP1/8/8.1/x86) compatibility layer
+          try:
+              from PySide6.QtCore import Qt, QThread, Signal
+              from PySide6.QtGui import QAction, QColor, QFont, QPainter
+              from PySide6.QtPrintSupport import QPrinter, QPrintPreviewDialog
+              from PySide6.QtWidgets import (
+                  QApplication, QCheckBox, QColorDialog, QComboBox, QDialog,
+                  QDialogButtonBox, QFileDialog, QFontComboBox, QHBoxLayout,
+                  QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow,
+                  QMessageBox, QProgressBar, QPushButton, QSpinBox, QSplitter,
+                  QStackedWidget, QTableWidget, QTableWidgetItem, QTextEdit,
+                  QToolBar, QVBoxLayout, QWidget,
+              )
+              QT_API = "PySide6"
+          except ImportError:
+              from PySide2.QtCore import Qt, QThread, Signal
+              from PySide2.QtGui import QColor, QFont, QPainter
+              from PySide2.QtPrintSupport import QPrinter, QPrintPreviewDialog
+              from PySide2.QtWidgets import (
+                  QAction, QApplication, QCheckBox, QColorDialog, QComboBox, QDialog,
+                  QDialogButtonBox, QFileDialog, QFontComboBox, QHBoxLayout,
+                  QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow,
+                  QMessageBox, QProgressBar, QPushButton, QSpinBox, QSplitter,
+                  QStackedWidget, QTableWidget, QTableWidgetItem, QTextEdit,
+                  QToolBar, QVBoxLayout, QWidget,
+              )
+              QT_API = "PySide2"
+
+          LD_RTL = Qt.RightToLeft
+          LD_LTR = Qt.LeftToRight
+          ITEM_CHECKABLE = Qt.ItemIsUserCheckable
+          ITEM_ENABLED = Qt.ItemIsEnabled
+          ITEM_SELECTABLE = Qt.ItemIsSelectable
+          CHK_ON = Qt.Checked
+          CHK_OFF = Qt.Unchecked
+          BTN_OK = QDialogButtonBox.Ok
+          BTN_CANCEL = QDialogButtonBox.Cancel
+          ROLE_ACCEPT = QMessageBox.AcceptRole
+          ROLE_ACTION = QMessageBox.ActionRole
+          ROLE_REJECT = QMessageBox.RejectRole
+          MB_YES = QMessageBox.Yes
+          NO_EDIT = QTableWidget.NoEditTriggers
+          PRN_HIGH = QPrinter.HighResolution
+          AR_KEEP = Qt.KeepAspectRatio
+          DLG_ACCEPTED = QDialog.Accepted
+
+
+          def qt_exec(obj):
+              return obj.exec() if hasattr(obj, "exec") else obj.exec_()
+
+
+          SUPPORTED_LANGS = {
+              "ar": ("العربية", LD_RTL),
+              "fr": ("Français", LD_LTR),
+              "en": ("English", LD_LTR),
+          }
+
+          TRANSLATIONS: Dict[str, Dict[str, str]] = {
+              "ar": {
+                  "app.title": "استوديو قوالب إكسل — محرر بصري وأتمتة متقدمة",
+                  "nav.projects": "المشاريع المحفوظة",
+                  "nav.template": "استيراد نموذج Excel",
+                  "nav.data": "استيراد بيانات الأشخاص",
+                  "nav.editor": "الربط البصري والمحرر",
+                  "nav.generate": "معاينة وإنشاء الملف النهائي",
+                  "nav.settings": "الإعدادات",
+                  "nav.help": "المساعدة",
+                  "menu.language": "اللغة",
+                  "btn.new_project": "مشروع جديد",
+                  "btn.save_project": "حفظ المشروع",
+                  "btn.open_project": "فتح المشروع",
+                  "btn.delete_project": "حذف",
+                  "btn.import_template": "اختيار ملف النموذج",
+                  "btn.import_data": "اختيار ملف البيانات",
+                  "btn.open_final": "فتح ملف نهائي للتعديل",
+                  "btn.map_cell": "ربط الخلية بعمود",
+                  "btn.unmap_cell": "إزالة الرابط",
+                  "btn.cell_type": "نوع الخلية",
+                  "btn.generate": "إنشاء الملف النهائي",
+                  "btn.save_as": "حفظ باسم جديد",
+                  "btn.save_changes": "حفظ التغييرات",
+                  "btn.print_preview": "معاينة الطباعة",
+                  "btn.undo": "تراجع",
+                  "btn.redo": "إعادة",
+                  "btn.bold": "عريض",
+                  "btn.italic": "مائل",
+                  "btn.underline": "تسطير",
+                  "btn.bg_color": "لون الخلفية",
+                  "btn.fg_color": "لون الخط",
+                  "btn.borders": "الحدود",
+                  "btn.wrap": "التفاف النص",
+                  "btn.merge": "دمج",
+                  "btn.unmerge": "فك الدمج",
+                  "btn.add_row": "+ صف",
+                  "btn.del_row": "- صف",
+                  "btn.add_col": "+ عمود",
+                  "btn.del_col": "- عمود",
+                  "btn.select_all": "تحديد الكل",
+                  "btn.select_none": "إلغاء التحديد",
+                  "btn.search_replace": "بحث واستبدال",
+                  "btn.backup": "نسخة احتياطية",
+                  "btn.cancel": "إلغاء",
+                  "lbl.sheet": "ورقة العمل:",
+                  "lbl.header_row": "صف العناوين:",
+                  "lbl.project_name": "اسم المشروع:",
+                  "lbl.output_mode": "وضع الإخراج:",
+                  "lbl.mode_modern": "Excel 2007–365 الحديث (.xlsx)",
+                  "lbl.mode_compat": "وضع التوافق Excel 2007–2016 (.xlsx)",
+                  "lbl.mode_xls97": "Excel 97–2003 القديم (.xls)",
+                  "lbl.mode_xlsm": "Excel مع ماكرو (.xlsm)",
+                  "lbl.name_col": "عمود اسم الورقة:",
+                  "lbl.zoom": "التكبير:",
+                  "lbl.mappings": "الروابط الحالية",
+                  "lbl.search_map": "بحث في الروابط...",
+                  "lbl.preview_person": "معاينة الشخص:",
+                  "lbl.empty_rows": "صفوف فارغة مكتشفة:",
+                  "lbl.selected_people": "الأشخاص المحددون:",
+                  "lbl.autosave": "حفظ تلقائي للمشروع عند التعديل",
+                  "type.linked": "مرتبطة",
+                  "type.editable": "قابلة للتعديل الفردي",
+                  "dlg.map_title": "ربط الخلية بعمود البيانات",
+                  "dlg.map_prompt": "اختر العمود المرتبط بالخلية {cell}:",
+                  "dlg.scope_title": "نطاق تعديل الخلية المرتبطة",
+                  "dlg.scope_msg": "الخلية {cell} مرتبطة بالعمود ({col}). أين تريد تطبيق التعديل؟",
+                  "dlg.scope_one": "هذه الورقة فقط",
+                  "dlg.scope_all": "جميع أوراق الأشخاص",
+                  "dlg.confirm_bulk": "سيتم تعديل الخلية {cell} في جميع الأوراق. هل أنت متأكد؟",
+                  "dlg.search_title": "بحث واستبدال",
+                  "dlg.search_find": "بحث عن:",
+                  "dlg.search_replace": "استبدال بـ:",
+                  "msg.ready": "جاهز (يعمل دون إنترنت 100%) — المحرك: {qt}",
+                  "msg.saved": "تم الحفظ بنجاح.",
+                  "msg.generated": "تم إنشاء الملف النهائي بنجاح:\n{path}\nعدد الأوراق: {count}",
+                  "msg.warnings_title": "تنبيهات التوافق قبل المتابعة",
+                  "msg.error_title": "حدث خطأ",
+                  "msg.no_template": "يرجى استيراد نموذج Excel أولاً.",
+                  "msg.no_data": "يرجى استيراد بيانات الأشخاص أولاً.",
+                  "msg.no_people_selected": "يرجى تحديد شخص واحد على الأقل.",
+                  "msg.warn_xlsm": "ملف النموذج بصيغة XLSM ويحتوي على ماكرو. سيتم تفعيل keep_vba=True للحفاظ عليه قدر الإمكان دون حذفه بصمت.",
+                  "msg.warn_xls": "ملف بصيغة XLS القديمة. تمت قراءته عبر xlrd؛ يرجى مراجعة التنسيقات والصور بعد التحويل إلى XLSX.",
+                  "msg.warn_compat": "وضع التوافق مفعّل: تحقّق من المعادلات الحديثة والألوان المخصّصة قبل الفتح في Excel 2007–2016.",
+                  "msg.warn_xls97_export": "تصدير Excel 97–2003 (.xls) محدود بـ 65,536 صف × 256 عمود و56 لونًا فقط، ولا يدعم الماكرو أو الصور الحديثة أو المعادلات الجديدة. راجع الملف بعد الحفظ.",
+                  "msg.warn_xlsm_export": "حفظ بصيغة .xlsm: يتم الحفاظ على الماكرو (VBA) إذا كان النموذج الأصلي بصيغة .xlsm؛ يرجى التحقق من الأزرار والعناصر داخل Microsoft Excel.",
+                  "msg.err_corrupt": "تعذّر قراءة الملف (قد يكون تالفًا أو محميًا بكلمة مرور).",
+                  "msg.err_save": "تعذّر حفظ الملف. تأكد أنه غير مفتوح في Excel وأن لديك صلاحية الكتابة.",
+                  "msg.help_body": "1) أنشئ مشروعًا جديدًا.\n2) استورد نموذج Excel واختر الورقة.\n3) استورد بيانات الأشخاص وحدّد صف العناوين.\n4) اضغط أي خلية ثم «ربط الخلية بعمود».\n5) عاين النتيجة واضغط «إنشاء الملف النهائي».\n6) يمكنك إعادة فتح الملف النهائي لتعديل كل ورقة باستقلالية تامة.\n\nيعمل البرنامج دون إنترنت 100% ولا تغادر بياناتك جهازك.",
+              },
+              "fr": {
+                  "app.title": "Studio de Modèles Excel — Éditeur Visuel & Automatisation",
+                  "nav.projects": "Projets enregistrés",
+                  "nav.template": "Importer modèle Excel",
+                  "nav.data": "Importer données",
+                  "nav.editor": "Liaison visuelle & Éditeur",
+                  "nav.generate": "Aperçu & Générer",
+                  "nav.settings": "Paramètres",
+                  "nav.help": "Aide",
+                  "menu.language": "Langue",
+                  "btn.new_project": "Nouveau projet",
+                  "btn.save_project": "Enregistrer le projet",
+                  "btn.open_project": "Ouvrir le projet",
+                  "btn.delete_project": "Supprimer",
+                  "btn.import_template": "Choisir le modèle",
+                  "btn.import_data": "Choisir le fichier de données",
+                  "btn.open_final": "Ouvrir un fichier final",
+                  "btn.map_cell": "Lier la cellule",
+                  "btn.unmap_cell": "Supprimer le lien",
+                  "btn.cell_type": "Type de cellule",
+                  "btn.generate": "Générer le fichier final",
+                  "btn.save_as": "Enregistrer sous",
+                  "btn.save_changes": "Enregistrer les modifications",
+                  "btn.print_preview": "Aperçu avant impression",
+                  "btn.undo": "Annuler",
+                  "btn.redo": "Rétablir",
+                  "btn.bold": "Gras",
+                  "btn.italic": "Italique",
+                  "btn.underline": "Souligné",
+                  "btn.bg_color": "Arrière-plan",
+                  "btn.fg_color": "Couleur police",
+                  "btn.borders": "Bordures",
+                  "btn.wrap": "Retour à la ligne",
+                  "btn.merge": "Fusionner",
+                  "btn.unmerge": "Dissocier",
+                  "btn.add_row": "+ Ligne",
+                  "btn.del_row": "- Ligne",
+                  "btn.add_col": "+ Colonne",
+                  "btn.del_col": "- Colonne",
+                  "btn.select_all": "Tout sélectionner",
+                  "btn.select_none": "Tout désélectionner",
+                  "btn.search_replace": "Rechercher/Remplacer",
+                  "btn.backup": "Sauvegarde",
+                  "btn.cancel": "Annuler",
+                  "lbl.sheet": "Feuille :",
+                  "lbl.header_row": "Ligne d'en-tête :",
+                  "lbl.project_name": "Nom du projet :",
+                  "lbl.output_mode": "Mode de sortie :",
+                  "lbl.mode_modern": "Excel 2007–365 moderne (.xlsx)",
+                  "lbl.mode_compat": "Compatibilité Excel 2007–2016 (.xlsx)",
+                  "lbl.mode_xls97": "Excel 97–2003 ancien (.xls)",
+                  "lbl.mode_xlsm": "Excel avec macros (.xlsm)",
+                  "lbl.name_col": "Colonne nom feuille :",
+                  "lbl.zoom": "Zoom :",
+                  "lbl.mappings": "Liaisons actives",
+                  "lbl.search_map": "Rechercher une liaison...",
+                  "lbl.preview_person": "Aperçu personne :",
+                  "lbl.empty_rows": "Lignes vides détectées :",
+                  "lbl.selected_people": "Personnes sélectionnées :",
+                  "lbl.autosave": "Sauvegarde automatique lors des modifications",
+                  "type.linked": "Liée",
+                  "type.editable": "Modifiable par personne",
+                  "dlg.map_title": "Lier la cellule à une colonne",
+                  "dlg.map_prompt": "Choisissez la colonne liée à la cellule {cell} :",
+                  "dlg.scope_title": "Portée de la modification",
+                  "dlg.scope_msg": "La cellule {cell} est liée à ({col}). Où appliquer ce changement ?",
+                  "dlg.scope_one": "Cette feuille uniquement",
+                  "dlg.scope_all": "Toutes les feuilles",
+                  "dlg.confirm_bulk": "La cellule {cell} sera modifiée sur toutes les feuilles. Continuer ?",
+                  "dlg.search_title": "Rechercher et remplacer",
+                  "dlg.search_find": "Rechercher :",
+                  "dlg.search_replace": "Remplacer par :",
+                  "msg.ready": "Prêt (100% hors ligne) — Moteur : {qt}",
+                  "msg.saved": "Enregistré avec succès.",
+                  "msg.generated": "Fichier final généré :\n{path}\nFeuilles : {count}",
+                  "msg.warnings_title": "Avertissements de compatibilité",
+                  "msg.error_title": "Erreur",
+                  "msg.no_template": "Veuillez d'abord importer un modèle Excel.",
+                  "msg.no_data": "Veuillez d'abord importer le fichier de données.",
+                  "msg.no_people_selected": "Sélectionnez au moins une personne.",
+                  "msg.warn_xlsm": "Fichier XLSM détecté : keep_vba=True sera activé pour préserver les macros.",
+                  "msg.warn_xls": "Ancien fichier XLS lu via xlrd ; vérifiez les styles et images après conversion en XLSX.",
+                  "msg.warn_compat": "Mode compatibilité actif : vérifiez les formules récentes avant Excel 2007–2016.",
+                  "msg.warn_xls97_export": "L'export Excel 97–2003 (.xls) est limité à 65 536 lignes × 256 colonnes, 56 couleurs et ne prend pas en charge les macros ni les images modernes.",
+                  "msg.warn_xlsm_export": "Export .xlsm : le projet VBA est conservé uniquement si le modèle source est .xlsm ; vérifiez dans Microsoft Excel.",
+                  "msg.err_corrupt": "Impossible de lire le fichier (corrompu ou protégé).",
+                  "msg.err_save": "Impossible d'enregistrer. Fermez le fichier dans Excel.",
+                  "msg.help_body": "1) Créez un projet.\n2) Importez le modèle Excel.\n3) Importez les données et la ligne d'en-tête.\n4) Cliquez sur une cellule puis « Lier la cellule ».\n5) Prévisualisez et générez.\n6) Rouvrez le fichier final pour éditer chaque feuille.\n\n100% hors ligne.",
+              },
+              "en": {
+                  "app.title": "Excel Template Studio — Visual Editor & Automation",
+                  "nav.projects": "Saved Projects",
+                  "nav.template": "Import Excel Template",
+                  "nav.data": "Import People Data",
+                  "nav.editor": "Visual Mapping & Editor",
+                  "nav.generate": "Preview & Generate",
+                  "nav.settings": "Settings",
+                  "nav.help": "Help",
+                  "menu.language": "Language",
+                  "btn.new_project": "New Project",
+                  "btn.save_project": "Save Project",
+                  "btn.open_project": "Open Project",
+                  "btn.delete_project": "Delete",
+                  "btn.import_template": "Choose Template File",
+                  "btn.import_data": "Choose Data File",
+                  "btn.open_final": "Open Final File to Edit",
+                  "btn.map_cell": "Link Cell to Column",
+                  "btn.unmap_cell": "Remove Link",
+                  "btn.cell_type": "Cell Type",
+                  "btn.generate": "Generate Final File",
+                  "btn.save_as": "Save As",
+                  "btn.save_changes": "Save Changes",
+                  "btn.print_preview": "Print Preview",
+                  "btn.undo": "Undo",
+                  "btn.redo": "Redo",
+                  "btn.bold": "Bold",
+                  "btn.italic": "Italic",
+                  "btn.underline": "Underline",
+                  "btn.bg_color": "Fill Color",
+                  "btn.fg_color": "Font Color",
+                  "btn.borders": "Borders",
+                  "btn.wrap": "Wrap Text",
+                  "btn.merge": "Merge",
+                  "btn.unmerge": "Unmerge",
+                  "btn.add_row": "+ Row",
+                  "btn.del_row": "- Row",
+                  "btn.add_col": "+ Column",
+                  "btn.del_col": "- Column",
+                  "btn.select_all": "Select All",
+                  "btn.select_none": "Select None",
+                  "btn.search_replace": "Find & Replace",
+                  "btn.backup": "Backup",
+                  "btn.cancel": "Cancel",
+                  "lbl.sheet": "Worksheet:",
+                  "lbl.header_row": "Header Row:",
+                  "lbl.project_name": "Project Name:",
+                  "lbl.output_mode": "Output Mode:",
+                  "lbl.mode_modern": "Modern Excel 2007–365 (.xlsx)",
+                  "lbl.mode_compat": "Excel 2007–2016 Compatibility (.xlsx)",
+                  "lbl.mode_xls97": "Legacy Excel 97–2003 (.xls)",
+                  "lbl.mode_xlsm": "Macro-Enabled Excel (.xlsm)",
+                  "lbl.name_col": "Sheet name column:",
+                  "lbl.zoom": "Zoom:",
+                  "lbl.mappings": "Active Mappings",
+                  "lbl.search_map": "Search mappings...",
+                  "lbl.preview_person": "Preview Person:",
+                  "lbl.empty_rows": "Empty rows detected:",
+                  "lbl.selected_people": "Selected people:",
+                  "lbl.autosave": "Auto-save project on edit",
+                  "type.linked": "Linked",
+                  "type.editable": "Individually Editable",
+                  "dlg.map_title": "Link Cell to Data Column",
+                  "dlg.map_prompt": "Select the column linked to cell {cell}:",
+                  "dlg.scope_title": "Linked Cell Edit Scope",
+                  "dlg.scope_msg": "Cell {cell} is linked to ({col}). Where should this change apply?",
+                  "dlg.scope_one": "This sheet only",
+                  "dlg.scope_all": "All people sheets",
+                  "dlg.confirm_bulk": "Cell {cell} will be updated across all sheets. Continue?",
+                  "dlg.search_title": "Find & Replace",
+                  "dlg.search_find": "Find:",
+                  "dlg.search_replace": "Replace with:",
+                  "msg.ready": "Ready (100% Offline) — Engine: {qt}",
+                  "msg.saved": "Saved successfully.",
+                  "msg.generated": "Final file generated:\n{path}\nSheets: {count}",
+                  "msg.warnings_title": "Compatibility Warnings",
+                  "msg.error_title": "Error",
+                  "msg.no_template": "Please import an Excel template first.",
+                  "msg.no_data": "Please import a people data file first.",
+                  "msg.no_people_selected": "Please select at least one person.",
+                  "msg.warn_xlsm": "XLSM template detected: keep_vba=True is enabled to preserve macros.",
+                  "msg.warn_xls": "Legacy XLS file read via xlrd; verify styles and images after conversion to XLSX.",
+                  "msg.warn_compat": "Compatibility mode enabled: verify modern formulas before Excel 2007–2016.",
+                  "msg.warn_xls97_export": "Excel 97–2003 (.xls) export is limited to 65,536 rows x 256 cols, 56 palette colors, and does not preserve macros or modern images. Review after saving.",
+                  "msg.warn_xlsm_export": "Saving as .xlsm: VBA macros are preserved only if the source template is .xlsm. Please verify controls inside Microsoft Excel.",
+                  "msg.err_corrupt": "Failed to read file (corrupted or password-protected).",
+                  "msg.err_save": "Failed to save file. Close it in Excel and check write permissions.",
+                  "msg.help_body": "1) Create a project.\n2) Import an Excel template.\n3) Import people data and pick the header row.\n4) Click any cell then Link Cell to Column.\n5) Preview and generate.\n6) Reopen the final file to edit each sheet independently.\n\n100% Offline.",
+              },
+          }
+
+          INVALID_SHEET_CHARS = re.compile(r'[:\\/?*\[\]]')
+          MODERN_FORMULAS = (
+              "XLOOKUP", "FILTER", "SORT", "SORTBY", "UNIQUE", "TEXTJOIN",
+              "IFS", "SWITCH", "LET", "LAMBDA", "SEQUENCE", "RANDARRAY",
+              "TEXTSPLIT", "TEXTBEFORE", "TEXTAFTER", "MAXIFS", "MINIFS",
+          )
+
+
+          class Translator:
+              def __init__(self, initial_lang: str = "ar"):
+                  self.lang = initial_lang if initial_lang in SUPPORTED_LANGS else "ar"
+
+              def set_language(self, lang_code: str, app: QApplication) -> None:
+                  if lang_code not in SUPPORTED_LANGS:
+                      return
+                  self.lang = lang_code
+                  app.setLayoutDirection(SUPPORTED_LANGS[lang_code][1])
+
+              def tr(self, key: str, **kwargs) -> str:
+                  text = TRANSLATIONS.get(self.lang, {}).get(key) or TRANSLATIONS["en"].get(key) or key
+                  if kwargs:
+                      try:
+                          return text.format(**kwargs)
+                      except KeyError:
+                          return text
+                  return text
+
+
+          class LocalDatabase:
+              def __init__(self, base_dir: Path):
+                  self.base_dir = base_dir
+                  self.base_dir.mkdir(parents=True, exist_ok=True)
+                  self.backups_dir = self.base_dir / "backups"
+                  self.backups_dir.mkdir(exist_ok=True)
+                  self.db_path = self.base_dir / "studio.sqlite3"
+                  self._init_schema()
+
+              def _connect(self) -> sqlite3.Connection:
+                  conn = sqlite3.connect(str(self.db_path))
+                  conn.row_factory = sqlite3.Row
+                  return conn
+
+              def _init_schema(self) -> None:
+                  with self._connect() as conn:
+                      conn.executescript(
+                          """
+                          CREATE TABLE IF NOT EXISTS settings (
+                              key TEXT PRIMARY KEY,
+                              value TEXT NOT NULL
+                          );
+                          CREATE TABLE IF NOT EXISTS projects (
+                              id INTEGER PRIMARY KEY AUTOINCREMENT,
+                              name TEXT NOT NULL,
+                              template_path TEXT DEFAULT '',
+                              template_sheet TEXT DEFAULT '',
+                              data_path TEXT DEFAULT '',
+                              data_sheet TEXT DEFAULT '',
+                              header_row INTEGER DEFAULT 1,
+                              output_mode TEXT DEFAULT 'modern',
+                              sheet_name_column TEXT DEFAULT '',
+                              mappings_json TEXT DEFAULT '{}',
+                              cell_types_json TEXT DEFAULT '{}',
+                              updated_at TEXT NOT NULL
+                          );
+                          """
+                      )
+
+              def get_setting(self, key: str, default: str = "") -> str:
+                  with self._connect() as conn:
+                      row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+                      return row["value"] if row else default
+
+              def set_setting(self, key: str, value: str) -> None:
+                  with self._connect() as conn:
+                      conn.execute(
+                          "INSERT INTO settings(key, value) VALUES(?, ?) "
+                          "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                          (key, value),
+                      )
+
+              def list_projects(self) -> List[Dict[str, Any]]:
+                  with self._connect() as conn:
+                      rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+                      return [self._row_to_dict(r) for r in rows]
+
+              def save_project(self, data: Dict[str, Any]) -> int:
+                  now = datetime.datetime.now().isoformat(timespec="seconds")
+                  pid = data.get("id")
+                  mappings_json = json.dumps(data.get("mappings", {}), ensure_ascii=False)
+                  cell_types_json = json.dumps(data.get("cell_types", {}), ensure_ascii=False)
+                  with self._connect() as conn:
+                      if pid:
+                          conn.execute(
+                              """
+                              UPDATE projects SET
+                                  name=?, template_path=?, template_sheet=?,
+                                  data_path=?, data_sheet=?, header_row=?,
+                                  output_mode=?, sheet_name_column=?,
+                                  mappings_json=?, cell_types_json=?, updated_at=?
+                              WHERE id=?
+                              """,
+                              (
+                                  data.get("name", "Untitled"),
+                                  data.get("template_path", ""),
+                                  data.get("template_sheet", ""),
+                                  data.get("data_path", ""),
+                                  data.get("data_sheet", ""),
+                                  int(data.get("header_row", 1)),
+                                  data.get("output_mode", "modern"),
+                                  data.get("sheet_name_column", ""),
+                                  mappings_json,
+                                  cell_types_json,
+                                  now,
+                                  pid,
+                              ),
+                          )
+                          return int(pid)
+                      cur = conn.execute(
+                          """
+                          INSERT INTO projects (
+                              name, template_path, template_sheet,
+                              data_path, data_sheet, header_row,
+                              output_mode, sheet_name_column,
+                              mappings_json, cell_types_json, updated_at
+                          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                          """,
+                          (
+                              data.get("name", "Untitled"),
+                              data.get("template_path", ""),
+                              data.get("template_sheet", ""),
+                              data.get("data_path", ""),
+                              data.get("data_sheet", ""),
+                              int(data.get("header_row", 1)),
+                              data.get("output_mode", "modern"),
+                              data.get("sheet_name_column", ""),
+                              mappings_json,
+                              cell_types_json,
+                              now,
+                          ),
+                      )
+                      return int(cur.lastrowid)
+
+              def get_project(self, project_id: int) -> Optional[Dict[str, Any]]:
+                  with self._connect() as conn:
+                      row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+                      return self._row_to_dict(row) if row else None
+
+              def delete_project(self, project_id: int) -> None:
+                  with self._connect() as conn:
+                      conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+
+              @staticmethod
+              def _row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+                  return {
+                      "id": row["id"],
+                      "name": row["name"],
+                      "template_path": row["template_path"],
+                      "template_sheet": row["template_sheet"],
+                      "data_path": row["data_path"],
+                      "data_sheet": row["data_sheet"],
+                      "header_row": row["header_row"],
+                      "output_mode": row["output_mode"],
+                      "sheet_name_column": row["sheet_name_column"],
+                      "mappings": json.loads(row["mappings_json"] or "{}"),
+                      "cell_types": json.loads(row["cell_types_json"] or "{}"),
+                      "updated_at": row["updated_at"],
+                  }
+
+
+          def sanitize_sheet_name(raw_name: str, existing: Set[str], fallback_idx: int) -> str:
+              clean = INVALID_SHEET_CHARS.sub(" ", str(raw_name or "")).strip().strip("'")
+              if not clean:
+                  clean = f"Sheet_{fallback_idx}"
+              base = clean[:31]
+              candidate = base
+              counter = 2
+              while candidate.lower() in existing:
+                  suffix = f"_{counter}"
+                  candidate = f"{base[:31 - len(suffix)]}{suffix}"
+                  counter += 1
+              existing.add(candidate.lower())
+              return candidate
+
+
+          def backup_file(source: Path, backups_dir: Path) -> Optional[Path]:
+              if not source.exists():
+                  return None
+              backups_dir.mkdir(parents=True, exist_ok=True)
+              stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+              dest = backups_dir / f"{source.stem}_{stamp}{source.suffix}"
+              shutil.copy2(str(source), str(dest))
+              return dest
+
+
+          def load_workbook_any(path: str, warnings: Optional[List[str]] = None) -> openpyxl.Workbook:
+              p = Path(path)
+              ext = p.suffix.lower()
+              if ext == ".xls":
+                  if warnings is not None:
+                      warnings.append("msg.warn_xls")
+                  book = xlrd.open_workbook(str(p), formatting_info=False)
+                  wb = openpyxl.Workbook()
+                  wb.remove(wb.active)
+                  for sheet_name in book.sheet_names():
+                      xsh = book.sheet_by_name(sheet_name)
+                      ws = wb.create_sheet(title=sheet_name[:31])
+                      for r in range(xsh.nrows):
+                          for c in range(xsh.ncols):
+                              cell = xsh.cell(r, c)
+                              val = cell.value
+                              if cell.ctype == xlrd.XL_CELL_DATE:
+                                  dt_tuple = xlrd.xldate_as_tuple(val, book.datemode)
+                                  val = datetime.datetime(*dt_tuple) if any(dt_tuple[3:]) else datetime.date(*dt_tuple[:3])
+                              elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
+                                  val = bool(val)
+                              elif cell.ctype == xlrd.XL_CELL_TEXT:
+                                  val = str(val)
+                              ws.cell(row=r + 1, column=c + 1, value=val)
+                  return wb
+              keep_vba = ext == ".xlsm"
+              if keep_vba and warnings is not None:
+                  warnings.append("msg.warn_xlsm")
+              return openpyxl.load_workbook(str(p), data_only=False, keep_vba=keep_vba)
+
+
+          def check_compatibility_warnings(wb: openpyxl.Workbook, output_mode: str) -> List[str]:
+              warns: List[str] = []
+              if output_mode == "xls97":
+                  warns.append("msg.warn_xls97_export")
+              elif output_mode == "xlsm":
+                  warns.append("msg.warn_xlsm_export")
+              elif output_mode == "compat":
+                  warns.append("msg.warn_compat")
+              if output_mode in ("compat", "xls97"):
+                  for ws in wb.worksheets:
+                      for row in ws.iter_rows():
+                          for cell in row:
+                              if isinstance(cell.value, str) and cell.value.startswith("="):
+                                  upper = cell.value.upper()
+                                  if any(fn + "(" in upper for fn in MODERN_FORMULAS):
+                                      warns.append(f"Formula compatibility warning: {ws.title}!{cell.coordinate}")
+                                      return warns
+              return warns
+
+
+          def save_workbook_xls97(wb: openpyxl.Workbook, output_path: str) -> None:
+              """Export openpyxl workbook to legacy Excel 97-2003 (.xls) format via xlwt."""
+              xwb = xlwt.Workbook(encoding="utf-8")
+              border_map = {"thin": 1, "medium": 2, "dashed": 3, "dotted": 4, "thick": 5, "double": 6, "hair": 7}
+              halign_map = {"left": 1, "center": 2, "right": 3, "fill": 4, "justify": 5}
+              valign_map = {"top": 0, "center": 1, "bottom": 2, "justify": 3}
+
+              for ws in wb.worksheets:
+                  xws = xwb.add_sheet(ws.title[:31], cell_overwrite_ok=True)
+                  xws.show_grid = bool(ws.sheet_view.showGridLines)
+                  xws.sheet_right_to_left = bool(ws.sheet_view.rightToLeft)
+                  xws.portrait = (ws.page_setup.orientation != "landscape")
+
+                  # Copy column widths and row heights (Excel 97-2003 max 256 cols, 65536 rows)
+                  for col_letter, dim in ws.column_dimensions.items():
+                      if dim.width:
+                          try:
+                              col_idx = openpyxl.utils.column_index_from_string(col_letter) - 1
+                              if 0 <= col_idx < 256:
+                                  xws.col(col_idx).width = min(65535, int(dim.width * 256))
+                          except Exception:
+                              pass
+                  for row_num, dim in ws.row_dimensions.items():
+                      if dim.height and 1 <= row_num <= 65536:
+                          xws.row(row_num - 1).height_mismatch = True
+                          xws.row(row_num - 1).height = int(dim.height * 20)
+
+                  merged_skip: Set[Tuple[int, int]] = set()
+                  merged_tops: Dict[Tuple[int, int], Tuple[int, int]] = {}
+                  for m in ws.merged_cells.ranges:
+                      if m.max_row <= 65536 and m.max_col <= 256:
+                          merged_tops[(m.min_row, m.min_col)] = (m.max_row, m.max_col)
+                          for rr in range(m.min_row, m.max_row + 1):
+                              for cc in range(m.min_col, m.max_col + 1):
+                                  if (rr, cc) != (m.min_row, m.min_col):
+                                      merged_skip.add((rr, cc))
+
+                  for row in ws.iter_rows(max_row=min(ws.max_row or 1, 65536), max_col=min(ws.max_column or 1, 256)):
+                      for cell in row:
+                          if isinstance(cell, MergedCell) or (cell.row, cell.column) in merged_skip:
+                              continue
+                          xf = xlwt.XFStyle()
+                          if cell.font:
+                              fnt = xlwt.Font()
+                              if cell.font.name:
+                                  fnt.name = str(cell.font.name)
+                              if cell.font.size:
+                                  fnt.height = int(float(cell.font.size) * 20)
+                              fnt.bold = bool(cell.font.bold)
+                              fnt.italic = bool(cell.font.italic)
+                              fnt.underline = 1 if cell.font.underline else 0
+                              xf.font = fnt
+                          if cell.alignment:
+                              alg = xlwt.Alignment()
+                              if cell.alignment.horizontal in halign_map:
+                                  alg.horz = halign_map[cell.alignment.horizontal]
+                              if cell.alignment.vertical in valign_map:
+                                  alg.vert = valign_map[cell.alignment.vertical]
+                              alg.wrap = 1 if cell.alignment.wrap_text else 0
+                              xf.alignment = alg
+                          if cell.border:
+                              brd = xlwt.Borders()
+                              if cell.border.left and cell.border.left.style:
+                                  brd.left = border_map.get(cell.border.left.style, 1)
+                              if cell.border.right and cell.border.right.style:
+                                  brd.right = border_map.get(cell.border.right.style, 1)
+                              if cell.border.top and cell.border.top.style:
+                                  brd.top = border_map.get(cell.border.top.style, 1)
+                              if cell.border.bottom and cell.border.bottom.style:
+                                  brd.bottom = border_map.get(cell.border.bottom.style, 1)
+                              xf.borders = brd
+                          if cell.number_format:
+                              xf.num_format_str = str(cell.number_format)
+
+                          val = cell.value
+                          if val is None:
+                              val = ""
+                          elif isinstance(val, str) and val.startswith("="):
+                              try:
+                                  val = xlwt.Formula(val[1:])
+                              except Exception:
+                                  val = val
+
+                          if (cell.row, cell.column) in merged_tops:
+                              r2, c2 = merged_tops[(cell.row, cell.column)]
+                              xws.write_merge(cell.row - 1, r2 - 1, cell.column - 1, c2 - 1, val, xf)
+                          else:
+                              xws.write(cell.row - 1, cell.column - 1, val, xf)
+
+              xwb.save(output_path)
+
+
+          def list_sheet_names(path: str) -> List[str]:
+              p = Path(path)
+              if p.suffix.lower() == ".xls":
+                  return xlrd.open_workbook(str(p)).sheet_names()
+              wb = openpyxl.load_workbook(str(p), read_only=True, keep_vba=(p.suffix.lower() == ".xlsm"))
+              names = wb.sheetnames
+              wb.close()
+              return names
+
+
+          def read_data_sheet(path: str, sheet_name: str, header_row: int = 1) -> Tuple[List[str], List[Dict[str, str]], int]:
+              p = Path(path)
+              rows_raw: List[List[object]] = []
+              if p.suffix.lower() == ".xls":
+                  book = xlrd.open_workbook(str(p))
+                  sh = book.sheet_by_name(sheet_name)
+                  for r in range(sh.nrows):
+                      row_vals = []
+                      for c in range(sh.ncols):
+                          cell = sh.cell(r, c)
+                          if cell.ctype == xlrd.XL_CELL_DATE:
+                              dt = xlrd.xldate_as_tuple(cell.value, book.datemode)
+                              row_vals.append(f"{dt[2]:02d}/{dt[1]:02d}/{dt[0]:04d}")
+                          elif cell.ctype == xlrd.XL_CELL_NUMBER:
+                              v = cell.value
+                              row_vals.append(str(int(v)) if float(v).is_integer() else str(v))
+                          else:
+                              row_vals.append("" if cell.value is None else str(cell.value))
+                      rows_raw.append(row_vals)
+              else:
+                  wb = openpyxl.load_workbook(str(p), data_only=True, read_only=True)
+                  ws = wb[sheet_name]
+                  for row in ws.iter_rows(values_only=True):
+                      row_vals = []
+                      for v in row:
+                          if v is None:
+                              row_vals.append("")
+                          elif isinstance(v, (datetime.datetime, datetime.date)):
+                              row_vals.append(v.strftime("%d/%m/%Y"))
+                          else:
+                              row_vals.append(str(v))
+                      rows_raw.append(row_vals)
+                  wb.close()
+
+              if not rows_raw or header_row < 1 or header_row > len(rows_raw):
+                  return [], [], 0
+
+              headers: List[str] = []
+              seen: Dict[str, int] = {}
+              for idx, h in enumerate(rows_raw[header_row - 1], start=1):
+                  name = str(h).strip() or f"Col_{idx}"
+                  if name in seen:
+                      seen[name] += 1
+                      name = f"{name}_{seen[name]}"
+                  else:
+                      seen[name] = 1
+                  headers.append(name)
+
+              records: List[Dict[str, str]] = []
+              empty_count = 0
+              for r_vals in rows_raw[header_row:]:
+                  if not any(str(x).strip() for x in r_vals):
+                      empty_count += 1
+                      continue
+                  records.append({h: (str(r_vals[idx]) if idx < len(r_vals) else "") for idx, h in enumerate(headers)})
+              return headers, records, empty_count
+
+
+          def clone_worksheet_contents(src: Worksheet, dst: Worksheet) -> None:
+              dst.sheet_view.rightToLeft = src.sheet_view.rightToLeft
+              dst.sheet_view.showGridLines = src.sheet_view.showGridLines
+              dst.page_setup.orientation = src.page_setup.orientation
+              dst.page_setup.paperSize = src.page_setup.paperSize
+              dst.page_setup.fitToWidth = src.page_setup.fitToWidth
+              dst.page_setup.fitToHeight = src.page_setup.fitToHeight
+              dst.page_margins = copy.copy(src.page_margins)
+              dst.sheet_properties.pageSetUpPr.fitToPage = src.sheet_properties.pageSetUpPr.fitToPage
+
+              for col_key, dim in src.column_dimensions.items():
+                  dst_dim = dst.column_dimensions[col_key]
+                  dst_dim.width = dim.width
+                  dst_dim.hidden = dim.hidden
+
+              for row_key, dim in src.row_dimensions.items():
+                  dst_dim = dst.row_dimensions[row_key]
+                  dst_dim.height = dim.height
+                  dst_dim.hidden = dim.hidden
+
+              for row in src.iter_rows():
+                  for cell in row:
+                      if isinstance(cell, MergedCell):
+                          continue
+                      new_cell = dst.cell(row=cell.row, column=cell.column, value=cell.value)
+                      if cell.has_style:
+                          new_cell.font = copy.copy(cell.font)
+                          new_cell.fill = copy.copy(cell.fill)
+                          new_cell.border = copy.copy(cell.border)
+                          new_cell.alignment = copy.copy(cell.alignment)
+                          new_cell.number_format = cell.number_format
+
+              for m_range in src.merged_cells.ranges:
+                  dst.merge_cells(str(m_range))
+
+              for img in getattr(src, "_images", []):
+                  try:
+                      cloned_img = XLImage(BytesIO(img._data()))
+                      cloned_img.width = img.width
+                      cloned_img.height = img.height
+                      cloned_img.anchor = copy.copy(img.anchor)
+                      dst.add_image(cloned_img)
+                  except Exception:
+                      pass
+
+
+          def generate_multi_sheet_workbook(
+              template_wb: openpyxl.Workbook,
+              template_sheet_name: str,
+              records: List[Dict[str, str]],
+              mappings: Dict[str, str],
+              sheet_name_column: str,
+              output_path: str,
+              progress_cb: Optional[Callable[[int, int], None]] = None,
+          ) -> int:
+              src_ws = template_wb[template_sheet_name]
+              out_wb = openpyxl.Workbook()
+              out_wb.remove(out_wb.active)
+              existing_names: Set[str] = set()
+              total = len(records)
+
+              for idx, person in enumerate(records, start=1):
+                  raw_name = person.get(sheet_name_column, "") if sheet_name_column else f"Person_{idx}"
+                  dst_ws = out_wb.create_sheet(title=sanitize_sheet_name(raw_name, existing_names, idx))
+                  clone_worksheet_contents(src_ws, dst_ws)
+                  for coord, col_name in mappings.items():
+                      if col_name in person:
+                          val = person[col_name]
+                          target = dst_ws[coord]
+                          if not isinstance(target, MergedCell):
+                              target.value = val
+                              if isinstance(val, str) and len(val) > 1 and val.startswith("0") and val.isdigit():
+                                  target.number_format = "@"
+                  if progress_cb:
+                      progress_cb(idx, total)
+
+              out_ext = Path(output_path).suffix.lower()
+              if out_ext == ".xls":
+                  save_workbook_xls97(out_wb, output_path)
+              else:
+                  out_wb.save(output_path)
+              return total
+
+
+          class GenerateWorker(QThread):
+              progress = Signal(int, int)
+              finished_ok = Signal(int, str)
+              failed = Signal(str)
+
+              def __init__(self, wb, sheet_name, records, mappings, name_col, output_path):
+                  super().__init__()
+                  self.wb = wb
+                  self.sheet_name = sheet_name
+                  self.records = records
+                  self.mappings = mappings
+                  self.name_col = name_col
+                  self.output_path = output_path
+
+              def run(self):
+                  try:
+                      count = generate_multi_sheet_workbook(
+                          self.wb, self.sheet_name, self.records, self.mappings,
+                          self.name_col, self.output_path, lambda cur, tot: self.progress.emit(cur, tot)
+                      )
+                      self.finished_ok.emit(count, self.output_path)
+                  except Exception as exc:
+                      self.failed.emit(str(exc))
+
+
+          class MainWindow(QMainWindow):
+              def __init__(self, app: QApplication, db: LocalDatabase, translator: Translator):
+                  super().__init__()
+                  self.app = app
+                  self.db = db
+                  self.t = translator
+                  self.project_id: Optional[int] = None
+                  self.project_name = "Untitled"
+                  self.template_path = ""
+                  self.template_sheet = ""
+                  self.data_path = ""
+                  self.data_sheet = ""
+                  self.header_row = 1
+                  self.output_mode = "modern"
+                  self.sheet_name_column = ""
+                  self.mappings: Dict[str, str] = {}
+                  self.cell_types: Dict[str, str] = {}
+                  self.active_wb: Optional[openpyxl.Workbook] = None
+                  self.active_wb_path = ""
+                  self.is_editing_final = False
+                  self.headers: List[str] = []
+                  self.records: List[Dict[str, str]] = []
+                  self.empty_rows_count = 0
+                  self.selected_indices: Set[int] = set()
+                  self.autosave = self.db.get_setting("autosave", "1") == "1"
+                  self.undo_stack: List[Dict[str, object]] = []
+                  self.redo_stack: List[Dict[str, object]] = []
+                  self._syncing_grid = False
+
+                  self.resize(1300, 780)
+                  self._build_ui()
+                  self.retranslate_ui()
+                  self.refresh_projects_list()
+
+              def _build_ui(self):
+                  self.toolbar = QToolBar()
+                  self.addToolBar(self.toolbar)
+                  self.lbl_lang = QLabel()
+                  self.toolbar.addWidget(self.lbl_lang)
+                  self.lang_combo = QComboBox()
+                  for code, (label, _) in SUPPORTED_LANGS.items():
+                      self.lang_combo.addItem(label, code)
+                  self.lang_combo.setCurrentIndex(list(SUPPORTED_LANGS.keys()).index(self.t.lang))
+                  self.lang_combo.currentIndexChanged.connect(self._on_language_changed)
+                  self.toolbar.addWidget(self.lang_combo)
+                  self.toolbar.addSeparator()
+                  self.act_open_final = QAction(self)
+                  self.act_open_final.triggered.connect(self._open_final_file_to_edit)
+                  self.toolbar.addAction(self.act_open_final)
+                  self.act_print = QAction(self)
+                  self.act_print.triggered.connect(self._open_print_preview)
+                  self.toolbar.addAction(self.act_print)
+
+                  central = QWidget()
+                  root = QHBoxLayout(central)
+                  self.nav_list = QListWidget()
+                  self.nav_list.setFixedWidth(220)
+                  self.nav_list.currentRowChanged.connect(self._on_nav_changed)
+                  root.addWidget(self.nav_list)
+                  self.stack = QStackedWidget()
+                  root.addWidget(self.stack, 1)
+                  self.setCentralWidget(central)
+
+                  self.stack.addWidget(self._page_projects())
+                  self.stack.addWidget(self._page_template())
+                  self.stack.addWidget(self._page_data())
+                  self.stack.addWidget(self._page_editor())
+                  self.stack.addWidget(self._page_generate())
+                  self.stack.addWidget(self._page_settings())
+                  self.stack.addWidget(self._page_help())
+
+                  self.status_bar = self.statusBar()
+                  self.progress_bar = QProgressBar()
+                  self.progress_bar.setFixedWidth(220)
+                  self.progress_bar.setVisible(False)
+                  self.status_bar.addPermanentWidget(self.progress_bar)
+
+              def _page_projects(self) -> QWidget:
+                  w = QWidget()
+                  layout = QVBoxLayout(w)
+                  top = QHBoxLayout()
+                  self.btn_new_proj = QPushButton()
+                  self.btn_new_proj.clicked.connect(self._new_project)
+                  self.btn_open_proj = QPushButton()
+                  self.btn_open_proj.clicked.connect(self._open_selected_project)
+                  self.btn_save_proj = QPushButton()
+                  self.btn_save_proj.clicked.connect(self._save_project)
+                  self.btn_del_proj = QPushButton()
+                  self.btn_del_proj.clicked.connect(self._delete_selected_project)
+                  self.btn_backup = QPushButton()
+                  self.btn_backup.clicked.connect(self._backup_active_file)
+                  for b in (self.btn_new_proj, self.btn_open_proj, self.btn_save_proj, self.btn_del_proj, self.btn_backup):
+                      top.addWidget(b)
+                  top.addStretch()
+                  layout.addLayout(top)
+                  nr = QHBoxLayout()
+                  self.lbl_proj_name = QLabel()
+                  self.edit_proj_name = QLineEdit(self.project_name)
+                  self.edit_proj_name.textChanged.connect(lambda txt: setattr(self, "project_name", txt))
+                  nr.addWidget(self.lbl_proj_name)
+                  nr.addWidget(self.edit_proj_name)
+                  layout.addLayout(nr)
+                  self.projects_list = QListWidget()
+                  layout.addWidget(self.projects_list, 1)
+                  return w
+
+              def _page_template(self) -> QWidget:
+                  w = QWidget()
+                  layout = QVBoxLayout(w)
+                  row = QHBoxLayout()
+                  self.btn_import_tpl = QPushButton()
+                  self.btn_import_tpl.clicked.connect(self._import_template)
+                  self.lbl_tpl_sheet = QLabel()
+                  self.combo_tpl_sheet = QComboBox()
+                  self.combo_tpl_sheet.currentTextChanged.connect(self._on_template_sheet_changed)
+                  row.addWidget(self.btn_import_tpl)
+                  row.addWidget(self.lbl_tpl_sheet)
+                  row.addWidget(self.combo_tpl_sheet)
+                  row.addStretch()
+                  layout.addLayout(row)
+                  self.lbl_tpl_path = QLabel("-")
+                  layout.addWidget(self.lbl_tpl_path)
+                  self.tpl_warnings = QTextEdit()
+                  self.tpl_warnings.setReadOnly(True)
+                  layout.addWidget(self.tpl_warnings, 1)
+                  return w
+
+              def _page_data(self) -> QWidget:
+                  w = QWidget()
+                  layout = QVBoxLayout(w)
+                  row = QHBoxLayout()
+                  self.btn_import_data = QPushButton()
+                  self.btn_import_data.clicked.connect(self._import_data_file)
+                  self.lbl_data_sheet = QLabel()
+                  self.combo_data_sheet = QComboBox()
+                  self.combo_data_sheet.currentTextChanged.connect(self._reload_data_table)
+                  self.lbl_header_row = QLabel()
+                  self.spin_header_row = QSpinBox()
+                  self.spin_header_row.setRange(1, 50)
+                  self.spin_header_row.setValue(1)
+                  self.spin_header_row.valueChanged.connect(self._reload_data_table)
+                  for widget in (self.btn_import_data, self.lbl_data_sheet, self.combo_data_sheet, self.lbl_header_row, self.spin_header_row):
+                      row.addWidget(widget)
+                  row.addStretch()
+                  layout.addLayout(row)
+                  sr = QHBoxLayout()
+                  self.btn_sel_all = QPushButton()
+                  self.btn_sel_all.clicked.connect(lambda: self._set_all_people_checked(True))
+                  self.btn_sel_none = QPushButton()
+                  self.btn_sel_none.clicked.connect(lambda: self._set_all_people_checked(False))
+                  self.lbl_data_stats = QLabel()
+                  sr.addWidget(self.btn_sel_all)
+                  sr.addWidget(self.btn_sel_none)
+                  sr.addWidget(self.lbl_data_stats)
+                  sr.addStretch()
+                  layout.addLayout(sr)
+                  self.data_table = QTableWidget()
+                  self.data_table.itemChanged.connect(self._on_data_check_changed)
+                  layout.addWidget(self.data_table, 1)
+                  return w
+
+              def _page_editor(self) -> QWidget:
+                  w = QWidget()
+                  layout = QVBoxLayout(w)
+                  bar1 = QHBoxLayout()
+                  self.combo_editor_sheet = QComboBox()
+                  self.combo_editor_sheet.currentTextChanged.connect(self._render_active_sheet_to_grid)
+                  self.btn_map_cell = QPushButton()
+                  self.btn_map_cell.clicked.connect(self._map_selected_cell)
+                  self.btn_unmap_cell = QPushButton()
+                  self.btn_unmap_cell.clicked.connect(self._unmap_selected_cell)
+                  self.btn_cell_type = QPushButton()
+                  self.btn_cell_type.clicked.connect(self._cycle_selected_cell_type)
+                  self.btn_save_wb = QPushButton()
+                  self.btn_save_wb.clicked.connect(self._save_active_workbook)
+                  self.btn_save_wb_as = QPushButton()
+                  self.btn_save_wb_as.clicked.connect(self._save_active_workbook_as)
+                  for widget in (self.combo_editor_sheet, self.btn_map_cell, self.btn_unmap_cell, self.btn_cell_type, self.btn_save_wb, self.btn_save_wb_as):
+                      bar1.addWidget(widget)
+                  bar1.addStretch()
+                  layout.addLayout(bar1)
+
+                  bar2 = QHBoxLayout()
+                  self.font_picker = QFontComboBox()
+                  self.font_picker.setMaximumWidth(150)
+                  self.font_picker.currentFontChanged.connect(lambda f: self._apply_font(family=f.family()))
+                  self.font_size = QSpinBox()
+                  self.font_size.setRange(6, 72)
+                  self.font_size.setValue(11)
+                  self.font_size.valueChanged.connect(lambda s: self._apply_font(size=s))
+                  self.btn_bold = QPushButton()
+                  self.btn_bold.clicked.connect(lambda: self._toggle_font_flag("bold"))
+                  self.btn_italic = QPushButton()
+                  self.btn_italic.clicked.connect(lambda: self._toggle_font_flag("italic"))
+                  self.btn_underline = QPushButton()
+                  self.btn_underline.clicked.connect(lambda: self._toggle_font_flag("underline"))
+                  self.btn_bg = QPushButton()
+                  self.btn_bg.clicked.connect(self._pick_bg_color)
+                  self.btn_fg = QPushButton()
+                  self.btn_fg.clicked.connect(self._pick_fg_color)
+                  self.btn_borders = QPushButton()
+                  self.btn_borders.clicked.connect(self._apply_thin_borders)
+                  self.btn_wrap = QPushButton()
+                  self.btn_wrap.clicked.connect(self._toggle_wrap_text)
+                  self.btn_merge = QPushButton()
+                  self.btn_merge.clicked.connect(self._merge_selection)
+                  self.btn_unmerge = QPushButton()
+                  self.btn_unmerge.clicked.connect(self._unmerge_selection)
+                  for widget in (self.font_picker, self.font_size, self.btn_bold, self.btn_italic, self.btn_underline, self.btn_bg, self.btn_fg, self.btn_borders, self.btn_wrap, self.btn_merge, self.btn_unmerge):
+                      bar2.addWidget(widget)
+                  bar2.addStretch()
+                  layout.addLayout(bar2)
+
+                  bar3 = QHBoxLayout()
+                  self.btn_add_row = QPushButton()
+                  self.btn_add_row.clicked.connect(self._insert_row)
+                  self.btn_del_row = QPushButton()
+                  self.btn_del_row.clicked.connect(self._delete_row)
+                  self.btn_add_col = QPushButton()
+                  self.btn_add_col.clicked.connect(self._insert_col)
+                  self.btn_del_col = QPushButton()
+                  self.btn_del_col.clicked.connect(self._delete_col)
+                  self.btn_undo = QPushButton()
+                  self.btn_undo.clicked.connect(self._undo)
+                  self.btn_redo = QPushButton()
+                  self.btn_redo.clicked.connect(self._redo)
+                  self.btn_find = QPushButton()
+                  self.btn_find.clicked.connect(self._find_replace_dialog)
+                  self.lbl_zoom = QLabel()
+                  self.spin_zoom = QSpinBox()
+                  self.spin_zoom.setRange(50, 200)
+                  self.spin_zoom.setValue(100)
+                  self.spin_zoom.setSuffix("%")
+                  self.spin_zoom.valueChanged.connect(self._apply_zoom)
+                  for widget in (self.btn_add_row, self.btn_del_row, self.btn_add_col, self.btn_del_col, self.btn_undo, self.btn_redo, self.btn_find, self.lbl_zoom, self.spin_zoom):
+                      bar3.addWidget(widget)
+                  bar3.addStretch()
+                  layout.addLayout(bar3)
+
+                  splitter = QSplitter()
+                  self.editor_grid = QTableWidget(30, 15)
+                  self.editor_grid.itemChanged.connect(self._on_grid_cell_edited)
+                  splitter.addWidget(self.editor_grid)
+                  mp = QWidget()
+                  mp.setMaximumWidth(280)
+                  mpl = QVBoxLayout(mp)
+                  self.lbl_mappings = QLabel()
+                  self.edit_search_map = QLineEdit()
+                  self.edit_search_map.textChanged.connect(self._refresh_mappings_list)
+                  self.mappings_list = QListWidget()
+                  mpl.addWidget(self.lbl_mappings)
+                  mpl.addWidget(self.edit_search_map)
+                  mpl.addWidget(self.mappings_list, 1)
+                  splitter.addWidget(mp)
+                  splitter.setStretchFactor(0, 1)
+                  layout.addWidget(splitter, 1)
+                  return w
+
+              def _page_generate(self) -> QWidget:
+                  w = QWidget()
+                  layout = QVBoxLayout(w)
+                  row = QHBoxLayout()
+                  self.lbl_out_mode = QLabel()
+                  self.combo_out_mode = QComboBox()
+                  self.combo_out_mode.addItem("", "modern")
+                  self.combo_out_mode.addItem("", "compat")
+                  self.combo_out_mode.addItem("", "xls97")
+                  self.combo_out_mode.addItem("", "xlsm")
+                  self.combo_out_mode.currentIndexChanged.connect(lambda: setattr(self, "output_mode", self.combo_out_mode.currentData()))
+                  self.lbl_name_col = QLabel()
+                  self.combo_name_col = QComboBox()
+                  self.combo_name_col.currentTextChanged.connect(lambda c: setattr(self, "sheet_name_column", c))
+                  self.btn_generate = QPushButton()
+                  self.btn_generate.clicked.connect(self._start_generate)
+                  for widget in (self.lbl_out_mode, self.combo_out_mode, self.lbl_name_col, self.combo_name_col, self.btn_generate):
+                      row.addWidget(widget)
+                  row.addStretch()
+                  layout.addLayout(row)
+                  pr = QHBoxLayout()
+                  self.lbl_prev_person = QLabel()
+                  self.combo_prev_person = QComboBox()
+                  self.combo_prev_person.currentIndexChanged.connect(self._render_preview)
+                  pr.addWidget(self.lbl_prev_person)
+                  pr.addWidget(self.combo_prev_person, 1)
+                  layout.addLayout(pr)
+                  self.preview_table = QTableWidget()
+                  self.preview_table.setEditTriggers(NO_EDIT)
+                  layout.addWidget(self.preview_table, 1)
+                  return w
+
+              def _page_settings(self) -> QWidget:
+                  w = QWidget()
+                  layout = QVBoxLayout(w)
+                  self.chk_autosave = QCheckBox()
+                  self.chk_autosave.setChecked(self.autosave)
+                  self.chk_autosave.toggled.connect(self._on_autosave_toggled)
+                  layout.addWidget(self.chk_autosave)
+                  layout.addStretch()
+                  return w
+
+              def _page_help(self) -> QWidget:
+                  w = QWidget()
+                  layout = QVBoxLayout(w)
+                  self.help_text = QTextEdit()
+                  self.help_text.setReadOnly(True)
+                  layout.addWidget(self.help_text)
+                  return w
+
+              def retranslate_ui(self):
+                  t = self.t.tr
+                  self.setWindowTitle(t("app.title"))
+                  self.lbl_lang.setText(t("menu.language") + " ")
+                  self.act_open_final.setText(t("btn.open_final"))
+                  self.act_print.setText(t("btn.print_preview"))
+                  cur_nav = max(0, self.nav_list.currentRow())
+                  self.nav_list.blockSignals(True)
+                  self.nav_list.clear()
+                  for k in ("nav.projects", "nav.template", "nav.data", "nav.editor", "nav.generate", "nav.settings", "nav.help"):
+                      self.nav_list.addItem(t(k))
+                  self.nav_list.setCurrentRow(cur_nav)
+                  self.nav_list.blockSignals(False)
+                  self.btn_new_proj.setText(t("btn.new_project"))
+                  self.btn_open_proj.setText(t("btn.open_project"))
+                  self.btn_save_proj.setText(t("btn.save_project"))
+                  self.btn_del_proj.setText(t("btn.delete_project"))
+                  self.btn_backup.setText(t("btn.backup"))
+                  self.lbl_proj_name.setText(t("lbl.project_name"))
+                  self.btn_import_tpl.setText(t("btn.import_template"))
+                  self.lbl_tpl_sheet.setText(t("lbl.sheet"))
+                  self.btn_import_data.setText(t("btn.import_data"))
+                  self.lbl_data_sheet.setText(t("lbl.sheet"))
+                  self.lbl_header_row.setText(t("lbl.header_row"))
+                  self.btn_sel_all.setText(t("btn.select_all"))
+                  self.btn_sel_none.setText(t("btn.select_none"))
+                  self.btn_map_cell.setText(t("btn.map_cell"))
+                  self.btn_unmap_cell.setText(t("btn.unmap_cell"))
+                  self.btn_cell_type.setText(t("btn.cell_type"))
+                  self.btn_save_wb.setText(t("btn.save_changes"))
+                  self.btn_save_wb_as.setText(t("btn.save_as"))
+                  self.btn_bold.setText(t("btn.bold"))
+                  self.btn_italic.setText(t("btn.italic"))
+                  self.btn_underline.setText(t("btn.underline"))
+                  self.btn_bg.setText(t("btn.bg_color"))
+                  self.btn_fg.setText(t("btn.fg_color"))
+                  self.btn_borders.setText(t("btn.borders"))
+                  self.btn_wrap.setText(t("btn.wrap"))
+                  self.btn_merge.setText(t("btn.merge"))
+                  self.btn_unmerge.setText(t("btn.unmerge"))
+                  self.btn_add_row.setText(t("btn.add_row"))
+                  self.btn_del_row.setText(t("btn.del_row"))
+                  self.btn_add_col.setText(t("btn.add_col"))
+                  self.btn_del_col.setText(t("btn.del_col"))
+                  self.btn_undo.setText(t("btn.undo"))
+                  self.btn_redo.setText(t("btn.redo"))
+                  self.btn_find.setText(t("btn.search_replace"))
+                  self.lbl_zoom.setText(t("lbl.zoom"))
+                  self.lbl_mappings.setText(t("lbl.mappings"))
+                  self.edit_search_map.setPlaceholderText(t("lbl.search_map"))
+                  self.lbl_out_mode.setText(t("lbl.output_mode"))
+                  self.lbl_name_col.setText(t("lbl.name_col"))
+                  self.combo_out_mode.setItemText(0, t("lbl.mode_modern"))
+                  self.combo_out_mode.setItemText(1, t("lbl.mode_compat"))
+                  self.combo_out_mode.setItemText(2, t("lbl.mode_xls97"))
+                  self.combo_out_mode.setItemText(3, t("lbl.mode_xlsm"))
+                  self.btn_generate.setText(t("btn.generate"))
+                  self.lbl_prev_person.setText(t("lbl.preview_person"))
+                  self.chk_autosave.setText(t("lbl.autosave"))
+                  self.help_text.setPlainText(t("msg.help_body"))
+                  self.status_bar.showMessage(t("msg.ready", qt=QT_API))
+                  self._update_data_stats()
+                  self._refresh_mappings_list()
+
+              def _on_language_changed(self):
+                  code = self.lang_combo.currentData()
+                  self.t.set_language(code, self.app)
+                  self.db.set_setting("language", code)
+                  self.retranslate_ui()
+
+              def _on_autosave_toggled(self, checked: bool):
+                  self.autosave = checked
+                  self.db.set_setting("autosave", "1" if checked else "0")
+
+              def _on_nav_changed(self, row: int):
+                  if 0 <= row < self.stack.count():
+                      self.stack.setCurrentIndex(row)
+                      if row == 4:
+                          self._refresh_preview_people()
+
+              def refresh_projects_list(self):
+                  self.projects_list.clear()
+                  for p in self.db.list_projects():
+                      self.projects_list.addItem(f"#{p['id']} | {p['name']} ({p['updated_at']})")
+
+              def _new_project(self):
+                  self.project_id = None
+                  self.project_name = "New Project"
+                  self.edit_proj_name.setText(self.project_name)
+                  self.template_path = self.template_sheet = self.data_path = self.data_sheet = ""
+                  self.mappings, self.cell_types = {}, {}
+                  self.active_wb = None
+                  self.headers, self.records = [], []
+                  self.selected_indices = set()
+                  self.is_editing_final = False
+                  self.lbl_tpl_path.setText("-")
+                  self._refresh_mappings_list()
+
+              def _save_project(self, silent: bool = False):
+                  self.project_id = self.db.save_project({
+                      "id": self.project_id,
+                      "name": self.project_name.strip() or "Untitled",
+                      "template_path": self.template_path,
+                      "template_sheet": self.template_sheet,
+                      "data_path": self.data_path,
+                      "data_sheet": self.data_sheet,
+                      "header_row": self.header_row,
+                      "output_mode": self.output_mode,
+                      "sheet_name_column": self.sheet_name_column,
+                      "mappings": self.mappings,
+                      "cell_types": self.cell_types,
+                  })
+                  self.refresh_projects_list()
+                  if not silent:
+                      QMessageBox.information(self, self.t.tr("app.title"), self.t.tr("msg.saved"))
+
+              def _open_selected_project(self):
+                  item = self.projects_list.currentItem()
+                  if not item:
+                      return
+                  proj = self.db.get_project(int(item.text().split("|")[0].strip().lstrip("#")))
+                  if not proj:
+                      return
+                  self.project_id = proj["id"]
+                  self.project_name = proj["name"]
+                  self.edit_proj_name.setText(self.project_name)
+                  self.template_path, self.template_sheet = proj["template_path"], proj["template_sheet"]
+                  self.data_path, self.data_sheet = proj["data_path"], proj["data_sheet"]
+                  self.header_row, self.output_mode = proj["header_row"], proj["output_mode"]
+                  self.sheet_name_column = proj["sheet_name_column"]
+                  self.mappings, self.cell_types = proj["mappings"], proj["cell_types"]
+                  if self.template_path and Path(self.template_path).exists():
+                      self._load_template_from_path(self.template_path, self.template_sheet)
+                  if self.data_path and Path(self.data_path).exists():
+                      self._load_data_from_path(self.data_path, self.data_sheet)
+                  self._refresh_mappings_list()
+
+              def _delete_selected_project(self):
+                  item = self.projects_list.currentItem()
+                  if item:
+                      self.db.delete_project(int(item.text().split("|")[0].strip().lstrip("#")))
+                      self.refresh_projects_list()
+
+              def _backup_active_file(self):
+                  target = self.active_wb_path or self.template_path
+                  if target:
+                      dest = backup_file(Path(target), self.db.backups_dir)
+                      if dest:
+                          QMessageBox.information(self, self.t.tr("app.title"), f"{self.t.tr('msg.saved')}\n{dest}")
+
+              def _import_template(self):
+                  path, _ = QFileDialog.getOpenFileName(self, self.t.tr("btn.import_template"), "", "Excel Files (*.xlsx *.xlsm *.xls)")
+                  if path:
+                      self.is_editing_final = False
+                      self._load_template_from_path(path)
+
+              def _open_final_file_to_edit(self):
+                  path, _ = QFileDialog.getOpenFileName(self, self.t.tr("btn.open_final"), "", "Excel Files (*.xlsx *.xlsm *.xls)")
+                  if path:
+                      self.is_editing_final = True
+                      self._load_template_from_path(path)
+                      self.nav_list.setCurrentRow(3)
+
+              def _load_template_from_path(self, path: str, preferred_sheet: str = ""):
+                  warns: List[str] = []
+                  try:
+                      wb = load_workbook_any(path, warns)
+                  except Exception:
+                      QMessageBox.critical(self, self.t.tr("msg.error_title"), self.t.tr("msg.err_corrupt"))
+                      return
+                  self.active_wb = wb
+                  self.active_wb_path = path
+                  if not self.is_editing_final:
+                      self.template_path = path
+                  self.lbl_tpl_path.setText(path)
+                  for combo in (self.combo_tpl_sheet, self.combo_editor_sheet):
+                      combo.blockSignals(True)
+                      combo.clear()
+                      combo.addItems(wb.sheetnames)
+                  target = preferred_sheet if preferred_sheet in wb.sheetnames else wb.sheetnames[0]
+                  self.template_sheet = target
+                  for combo in (self.combo_tpl_sheet, self.combo_editor_sheet):
+                      combo.setCurrentText(target)
+                      combo.blockSignals(False)
+                  all_warns = [self.t.tr(k) if k.startswith("msg.") else k for k in warns + check_compatibility_warnings(wb, self.output_mode)]
+                  self.tpl_warnings.setPlainText("\n".join(all_warns))
+                  if all_warns:
+                      QMessageBox.warning(self, self.t.tr("msg.warnings_title"), "\n".join(all_warns))
+                  self._render_active_sheet_to_grid()
+                  if self.autosave and not self.is_editing_final:
+                      self._save_project(silent=True)
+
+              def _on_template_sheet_changed(self, sheet_name: str):
+                  if sheet_name and self.active_wb and sheet_name in self.active_wb.sheetnames:
+                      self.template_sheet = sheet_name
+                      self.combo_editor_sheet.setCurrentText(sheet_name)
+                      self._render_active_sheet_to_grid()
+
+              def _import_data_file(self):
+                  path, _ = QFileDialog.getOpenFileName(self, self.t.tr("btn.import_data"), "", "Excel Files (*.xlsx *.xlsm *.xls)")
+                  if path:
+                      self._load_data_from_path(path)
+
+              def _load_data_from_path(self, path: str, preferred_sheet: str = ""):
+                  try:
+                      sheets = list_sheet_names(path)
+                  except Exception:
+                      QMessageBox.critical(self, self.t.tr("msg.error_title"), self.t.tr("msg.err_corrupt"))
+                      return
+                  self.data_path = path
+                  self.combo_data_sheet.blockSignals(True)
+                  self.combo_data_sheet.clear()
+                  self.combo_data_sheet.addItems(sheets)
+                  target = preferred_sheet if preferred_sheet in sheets else sheets[0]
+                  self.data_sheet = target
+                  self.combo_data_sheet.setCurrentText(target)
+                  self.combo_data_sheet.blockSignals(False)
+                  self._reload_data_table()
+
+              def _reload_data_table(self):
+                  if not self.data_path or not self.combo_data_sheet.currentText():
+                      return
+                  self.data_sheet = self.combo_data_sheet.currentText()
+                  self.header_row = self.spin_header_row.value()
+                  try:
+                      headers, records, empty_count = read_data_sheet(self.data_path, self.data_sheet, self.header_row)
+                  except Exception:
+                      QMessageBox.critical(self, self.t.tr("msg.error_title"), self.t.tr("msg.err_corrupt"))
+                      return
+                  self.headers, self.records, self.empty_rows_count = headers, records, empty_count
+                  self.selected_indices = set(range(len(records)))
+                  self.combo_name_col.blockSignals(True)
+                  self.combo_name_col.clear()
+                  self.combo_name_col.addItems(headers)
+                  if self.sheet_name_column in headers:
+                      self.combo_name_col.setCurrentText(self.sheet_name_column)
+                  elif headers:
+                      self.sheet_name_column = headers[0]
+                  self.combo_name_col.blockSignals(False)
+                  self.data_table.blockSignals(True)
+                  self.data_table.setColumnCount(len(headers) + 1)
+                  self.data_table.setHorizontalHeaderLabels(["✓"] + headers)
+                  self.data_table.setRowCount(len(records))
+                  for r_idx, rec in enumerate(records):
+                      chk = QTableWidgetItem()
+                      chk.setFlags(ITEM_CHECKABLE | ITEM_ENABLED)
+                      chk.setCheckState(CHK_ON)
+                      self.data_table.setItem(r_idx, 0, chk)
+                      for c_idx, h in enumerate(headers, start=1):
+                          it = QTableWidgetItem(rec.get(h, ""))
+                          it.setFlags(ITEM_ENABLED | ITEM_SELECTABLE)
+                          self.data_table.setItem(r_idx, c_idx, it)
+                  self.data_table.blockSignals(False)
+                  self._update_data_stats()
+
+              def _set_all_people_checked(self, checked: bool):
+                  state = CHK_ON if checked else CHK_OFF
+                  self.data_table.blockSignals(True)
+                  for r in range(self.data_table.rowCount()):
+                      it = self.data_table.item(r, 0)
+                      if it is not None:
+                          it.setCheckState(state)
+                  self.data_table.blockSignals(False)
+                  self.selected_indices = set(range(len(self.records))) if checked else set()
+                  self._update_data_stats()
+
+              def _on_data_check_changed(self, item: QTableWidgetItem):
+                  if item.column() == 0:
+                      if item.checkState() == CHK_ON:
+                          self.selected_indices.add(item.row())
+                      else:
+                          self.selected_indices.discard(item.row())
+                      self._update_data_stats()
+
+              def _update_data_stats(self):
+                  self.lbl_data_stats.setText(
+                      f"{self.t.tr('lbl.selected_people')} {len(self.selected_indices)} / {len(self.records)}"
+                      f"   |   {self.t.tr('lbl.empty_rows')} {self.empty_rows_count}"
+                  )
+
+              def _current_ws(self):
+                  if not self.active_wb:
+                      return None
+                  name = self.combo_editor_sheet.currentText()
+                  return self.active_wb[name] if name in self.active_wb.sheetnames else None
+
+              def _push_undo(self):
+                  ws = self._current_ws()
+                  if not ws:
+                      return
+                  snap = {
+                      c.coordinate: (c.value, copy.copy(c.font), copy.copy(c.fill), copy.copy(c.border), copy.copy(c.alignment))
+                      for row in ws.iter_rows() for c in row if not isinstance(c, MergedCell)
+                  }
+                  self.undo_stack.append({"sheet": ws.title, "cells": snap})
+                  if len(self.undo_stack) > 30:
+                      self.undo_stack.pop(0)
+                  self.redo_stack.clear()
+
+              def _restore_snapshot(self, snap: Dict[str, object]):
+                  ws = self._current_ws()
+                  if not ws or snap.get("sheet") != ws.title:
+                      return
+                  for coord, (val, fnt, fill, brd, algn) in snap["cells"].items():  # type: ignore
+                      c = ws[coord]
+                      if not isinstance(c, MergedCell):
+                          c.value, c.font, c.fill, c.border, c.alignment = val, copy.copy(fnt), copy.copy(fill), copy.copy(brd), copy.copy(algn)
+                  self._render_active_sheet_to_grid()
+
+              def _undo(self):
+                  if not self.undo_stack:
+                      return
+                  ws = self._current_ws()
+                  if ws:
+                      cur = {
+                          c.coordinate: (c.value, copy.copy(c.font), copy.copy(c.fill), copy.copy(c.border), copy.copy(c.alignment))
+                          for row in ws.iter_rows() for c in row if not isinstance(c, MergedCell)
+                      }
+                      self.redo_stack.append({"sheet": ws.title, "cells": cur})
+                  self._restore_snapshot(self.undo_stack.pop())
+
+              def _redo(self):
+                  if self.redo_stack:
+                      snap = self.redo_stack.pop()
+                      self.undo_stack.append(snap)
+                      self._restore_snapshot(snap)
+
+              def _render_active_sheet_to_grid(self):
+                  ws = self._current_ws()
+                  if not ws:
+                      return
+                  self._syncing_grid = True
+                  self.editor_grid.clearSpans()
+                  max_r, max_c = max(ws.max_row, 25), max(ws.max_column, 12)
+                  self.editor_grid.setRowCount(max_r)
+                  self.editor_grid.setColumnCount(max_c)
+                  self.editor_grid.setHorizontalHeaderLabels([get_column_letter(i) for i in range(1, max_c + 1)])
+                  for r in range(1, max_r + 1):
+                      for c in range(1, max_c + 1):
+                          cell = ws.cell(row=r, column=c)
+                          if isinstance(cell, MergedCell):
+                              continue
+                          coord = cell.coordinate
+                          item = QTableWidgetItem("" if cell.value is None else str(cell.value))
+                          qf = QFont()
+                          if cell.font:
+                              if cell.font.name:
+                                  qf.setFamily(cell.font.name)
+                              if cell.font.size:
+                                  qf.setPointSize(int(cell.font.size))
+                              qf.setBold(bool(cell.font.bold))
+                              qf.setItalic(bool(cell.font.italic))
+                              qf.setUnderline(bool(cell.font.underline))
+                              if cell.font.color and cell.font.color.type == "rgb" and cell.font.color.rgb:
+                                  item.setForeground(QColor(f"#{cell.font.color.rgb[-6:]}"))
+                          item.setFont(qf)
+                          if coord in self.mappings:
+                              item.setBackground(QColor("#D1FAE5"))
+                              item.setToolTip(f"{self.t.tr('type.linked')}: {self.mappings[coord]}")
+                          elif self.cell_types.get(coord) == "editable":
+                              item.setBackground(QColor("#DBEAFE"))
+                              item.setToolTip(self.t.tr("type.editable"))
+                          elif cell.fill and cell.fill.fill_type == "solid" and cell.fill.fgColor and cell.fill.fgColor.type == "rgb":
+                              rgb = (cell.fill.fgColor.rgb or "FFFFFF")[-6:]
+                              if rgb.upper() != "000000":
+                                  item.setBackground(QColor(f"#{rgb}"))
+                          self.editor_grid.setItem(r - 1, c - 1, item)
+                  for m in ws.merged_cells.ranges:
+                      self.editor_grid.setSpan(m.min_row - 1, m.min_col - 1, m.max_row - m.min_row + 1, m.max_col - m.min_col + 1)
+                  self._syncing_grid = False
+
+              def _on_grid_cell_edited(self, item: QTableWidgetItem):
+                  if self._syncing_grid:
+                      return
+                  ws = self._current_ws()
+                  if not ws:
+                      return
+                  coord = f"{get_column_letter(item.column() + 1)}{item.row() + 1}"
+                  new_val = item.text()
+                  if coord in self.mappings and self.is_editing_final:
+                      msg = QMessageBox(self)
+                      msg.setWindowTitle(self.t.tr("dlg.scope_title"))
+                      msg.setText(self.t.tr("dlg.scope_msg", cell=coord, col=self.mappings[coord]))
+                      b_one = msg.addButton(self.t.tr("dlg.scope_one"), ROLE_ACCEPT)
+                      b_all = msg.addButton(self.t.tr("dlg.scope_all"), ROLE_ACTION)
+                      b_cancel = msg.addButton(self.t.tr("btn.cancel"), ROLE_REJECT)
+                      qt_exec(msg)
+                      clicked = msg.clickedButton()
+                      if clicked == b_cancel:
+                          self._render_active_sheet_to_grid()
+                          return
+                      self._push_undo()
+                      if clicked == b_all:
+                          if QMessageBox.question(self, self.t.tr("dlg.scope_title"), self.t.tr("dlg.confirm_bulk", cell=coord)) != MB_YES:
+                              self._render_active_sheet_to_grid()
+                              return
+                          for s in self.active_wb.worksheets:
+                              if not isinstance(s[coord], MergedCell):
+                                  s[coord].value = new_val
+                          return
+                      if clicked == b_one and not isinstance(ws[coord], MergedCell):
+                          ws[coord].value = new_val
+                          return
+                  else:
+                      self._push_undo()
+                  if not isinstance(ws[coord], MergedCell):
+                      ws[coord].value = new_val
+
+              def _selected_coord(self) -> Optional[str]:
+                  r, c = self.editor_grid.currentRow(), self.editor_grid.currentColumn()
+                  return f"{get_column_letter(c + 1)}{r + 1}" if r >= 0 and c >= 0 else None
+
+              def _map_selected_cell(self):
+                  coord = self._selected_coord()
+                  if not coord:
+                      return
+                  if not self.headers:
+                      QMessageBox.warning(self, self.t.tr("msg.error_title"), self.t.tr("msg.no_data"))
+                      return
+                  col, ok = QInputDialog.getItem(self, self.t.tr("dlg.map_title"), self.t.tr("dlg.map_prompt", cell=coord), self.headers, 0, False)
+                  if ok and col:
+                      self.mappings[coord] = col
+                      self.cell_types[coord] = "linked"
+                      self._refresh_mappings_list()
+                      self._render_active_sheet_to_grid()
+                      if self.autosave:
+                          self._save_project(silent=True)
+
+              def _unmap_selected_cell(self):
+                  coord = self._selected_coord()
+                  if coord and coord in self.mappings:
+                      del self.mappings[coord]
+                      self.cell_types[coord] = "static"
+                      self._refresh_mappings_list()
+                      self._render_active_sheet_to_grid()
+
+              def _cycle_selected_cell_type(self):
+                  coord = self._selected_coord()
+                  if not coord:
+                      return
+                  nxt = {"static": "editable", "editable": "static", "linked": "editable"}[self.cell_types.get(coord, "static")]
+                  if nxt != "linked" and coord in self.mappings:
+                      del self.mappings[coord]
+                  self.cell_types[coord] = nxt
+                  self._refresh_mappings_list()
+                  self._render_active_sheet_to_grid()
+
+              def _refresh_mappings_list(self):
+                  self.mappings_list.clear()
+                  q = self.edit_search_map.text().strip().lower()
+                  for coord, col in sorted(self.mappings.items()):
+                      line = f"{coord}  →  {col}"
+                      if not q or q in line.lower():
+                          self.mappings_list.addItem(line)
+
+              def _selected_cells_ws(self):
+                  ws = self._current_ws()
+                  if not ws:
+                      return []
+                  return [ws.cell(row=i.row() + 1, column=i.column() + 1) for i in self.editor_grid.selectedIndexes() if not isinstance(ws.cell(row=i.row() + 1, column=i.column() + 1), MergedCell)]
+
+              def _apply_font(self, family: Optional[str] = None, size: Optional[int] = None):
+                  cells = self._selected_cells_ws()
+                  if not cells:
+                      return
+                  self._push_undo()
+                  for c in cells:
+                      f = copy.copy(c.font) if c.font else Font()
+                      if family:
+                          f.name = family
+                      if size:
+                          f.size = size
+                      c.font = f
+                  self._render_active_sheet_to_grid()
+
+              def _toggle_font_flag(self, attr: str):
+                  cells = self._selected_cells_ws()
+                  if not cells:
+                      return
+                  self._push_undo()
+                  for c in cells:
+                      f = copy.copy(c.font) if c.font else Font()
+                      setattr(f, attr, not bool(getattr(f, attr)))
+                      c.font = f
+                  self._render_active_sheet_to_grid()
+
+              def _pick_bg_color(self):
+                  color = QColorDialog.getColor(parent=self)
+                  cells = self._selected_cells_ws()
+                  if color.isValid() and cells:
+                      self._push_undo()
+                      h = color.name().lstrip("#").upper()
+                      for c in cells:
+                          c.fill = PatternFill(start_color=h, end_color=h, fill_type="solid")
+                      self._render_active_sheet_to_grid()
+
+              def _pick_fg_color(self):
+                  color = QColorDialog.getColor(parent=self)
+                  cells = self._selected_cells_ws()
+                  if color.isValid() and cells:
+                      self._push_undo()
+                      h = color.name().lstrip("#").upper()
+                      for c in cells:
+                          f = copy.copy(c.font) if c.font else Font()
+                          f.color = h
+                          c.font = f
+                      self._render_active_sheet_to_grid()
+
+              def _apply_thin_borders(self):
+                  cells = self._selected_cells_ws()
+                  if cells:
+                      self._push_undo()
+                      s = Side(style="thin", color="000000")
+                      for c in cells:
+                          c.border = Border(left=s, right=s, top=s, bottom=s)
+                      self._render_active_sheet_to_grid()
+
+              def _toggle_wrap_text(self):
+                  cells = self._selected_cells_ws()
+                  if cells:
+                      self._push_undo()
+                      for c in cells:
+                          a = copy.copy(c.alignment) if c.alignment else Alignment()
+                          a.wrap_text = not bool(a.wrap_text)
+                          c.alignment = a
+                      self._render_active_sheet_to_grid()
+
+              def _merge_selection(self):
+                  ws = self._current_ws()
+                  rngs = self.editor_grid.selectedRanges()
+                  if ws and rngs:
+                      self._push_undo()
+                      rg = rngs[0]
+                      ws.merge_cells(start_row=rg.topRow() + 1, start_column=rg.leftColumn() + 1, end_row=rg.bottomRow() + 1, end_column=rg.rightColumn() + 1)
+                      self._render_active_sheet_to_grid()
+
+              def _unmerge_selection(self):
+                  ws = self._current_ws()
+                  rngs = self.editor_grid.selectedRanges()
+                  if ws and rngs:
+                      self._push_undo()
+                      rg = rngs[0]
+                      for m in list(ws.merged_cells.ranges):
+                          if m.min_row <= rg.bottomRow() + 1 and m.max_row >= rg.topRow() + 1 and m.min_col <= rg.rightColumn() + 1 and m.max_col >= rg.leftColumn() + 1:
+                              ws.unmerge_cells(str(m))
+                      self._render_active_sheet_to_grid()
+
+              def _insert_row(self):
+                  ws, r = self._current_ws(), self.editor_grid.currentRow()
+                  if ws and r >= 0:
+                      ws.insert_rows(r + 1)
+                      self._render_active_sheet_to_grid()
+
+              def _delete_row(self):
+                  ws, r = self._current_ws(), self.editor_grid.currentRow()
+                  if ws and r >= 0:
+                      ws.delete_rows(r + 1)
+                      self._render_active_sheet_to_grid()
+
+              def _insert_col(self):
+                  ws, c = self._current_ws(), self.editor_grid.currentColumn()
+                  if ws and c >= 0:
+                      ws.insert_cols(c + 1)
+                      self._render_active_sheet_to_grid()
+
+              def _delete_col(self):
+                  ws, c = self._current_ws(), self.editor_grid.currentColumn()
+                  if ws and c >= 0:
+                      ws.delete_cols(c + 1)
+                      self._render_active_sheet_to_grid()
+
+              def _apply_zoom(self, pct: int):
+                  f = self.editor_grid.font()
+                  f.setPointSize(max(6, int(10 * pct / 100)))
+                  self.editor_grid.setFont(f)
+
+              def _find_replace_dialog(self):
+                  ws = self._current_ws()
+                  if not ws:
+                      return
+                  dlg = QDialog(self)
+                  dlg.setWindowTitle(self.t.tr("dlg.search_title"))
+                  ly = QVBoxLayout(dlg)
+                  find_e, rep_e = QLineEdit(), QLineEdit()
+                  ly.addWidget(QLabel(self.t.tr("dlg.search_find")))
+                  ly.addWidget(find_e)
+                  ly.addWidget(QLabel(self.t.tr("dlg.search_replace")))
+                  ly.addWidget(rep_e)
+                  btns = QDialogButtonBox(BTN_OK | BTN_CANCEL)
+                  btns.accepted.connect(dlg.accept)
+                  btns.rejected.connect(dlg.reject)
+                  ly.addWidget(btns)
+                  if qt_exec(dlg) == DLG_ACCEPTED and find_e.text():
+                      self._push_undo()
+                      for row in ws.iter_rows():
+                          for c in row:
+                              if not isinstance(c, MergedCell) and isinstance(c.value, str) and find_e.text() in c.value:
+                                  c.value = c.value.replace(find_e.text(), rep_e.text())
+                      self._render_active_sheet_to_grid()
+
+              def _save_active_workbook(self):
+                  if not self.active_wb or not self.active_wb_path:
+                      return
+                  if self.active_wb_path.lower().endswith(".xls"):
+                      self._save_active_workbook_as()
+                      return
+                  try:
+                      backup_file(Path(self.active_wb_path), self.db.backups_dir)
+                      self.active_wb.save(self.active_wb_path)
+                      QMessageBox.information(self, self.t.tr("app.title"), self.t.tr("msg.saved"))
+                  except Exception:
+                      QMessageBox.critical(self, self.t.tr("msg.error_title"), self.t.tr("msg.err_save"))
+
+              def _save_active_workbook_as(self):
+                  if not self.active_wb:
+                      return
+                  path, _ = QFileDialog.getSaveFileName(
+                      self,
+                      self.t.tr("btn.save_as"),
+                      "Edited.xlsx",
+                      "Excel 2007-365 (*.xlsx);;Excel Macro-Enabled (*.xlsm);;Excel 97-2003 (*.xls)",
+                  )
+                  if path:
+                      try:
+                          if path.lower().endswith(".xls"):
+                              QMessageBox.warning(self, self.t.tr("msg.warnings_title"), self.t.tr("msg.warn_xls97_export"))
+                              save_workbook_xls97(self.active_wb, path)
+                          else:
+                              if path.lower().endswith(".xlsm"):
+                                  QMessageBox.warning(self, self.t.tr("msg.warnings_title"), self.t.tr("msg.warn_xlsm_export"))
+                              self.active_wb.save(path)
+                          self.active_wb_path = path
+                          QMessageBox.information(self, self.t.tr("app.title"), self.t.tr("msg.saved"))
+                      except Exception:
+                          QMessageBox.critical(self, self.t.tr("msg.error_title"), self.t.tr("msg.err_save"))
+
+              def _refresh_preview_people(self):
+                  self.combo_prev_person.blockSignals(True)
+                  self.combo_prev_person.clear()
+                  for idx in sorted(self.selected_indices):
+                      self.combo_prev_person.addItem(str(self.records[idx].get(self.sheet_name_column, f"#{idx + 1}")), idx)
+                  self.combo_prev_person.blockSignals(False)
+                  self._render_preview()
+
+              def _render_preview(self):
+                  ws, idx = self._current_ws(), self.combo_prev_person.currentData()
+                  if not ws or idx is None:
+                      return
+                  person = self.records[idx]
+                  max_r, max_c = max(ws.max_row, 20), max(ws.max_column, 10)
+                  self.preview_table.setRowCount(max_r)
+                  self.preview_table.setColumnCount(max_c)
+                  self.preview_table.setHorizontalHeaderLabels([get_column_letter(i) for i in range(1, max_c + 1)])
+                  for r in range(1, max_r + 1):
+                      for c in range(1, max_c + 1):
+                          cell = ws.cell(row=r, column=c)
+                          if not isinstance(cell, MergedCell):
+                              val = person.get(self.mappings[cell.coordinate], "") if cell.coordinate in self.mappings else ("" if cell.value is None else str(cell.value))
+                              self.preview_table.setItem(r - 1, c - 1, QTableWidgetItem(val))
+
+              def _start_generate(self):
+                  if not self.active_wb or not self.template_sheet:
+                      QMessageBox.warning(self, self.t.tr("msg.error_title"), self.t.tr("msg.no_template"))
+                      return
+                  if not self.records:
+                      QMessageBox.warning(self, self.t.tr("msg.error_title"), self.t.tr("msg.no_data"))
+                      return
+                  chosen = [self.records[i] for i in sorted(self.selected_indices)]
+                  if not chosen:
+                      QMessageBox.warning(self, self.t.tr("msg.error_title"), self.t.tr("msg.no_people_selected"))
+                      return
+                  if self.output_mode == "xls97":
+                      default_name, file_filter = "Documents_Final.xls", "Excel 97-2003 (*.xls);;Excel 2007-365 (*.xlsx)"
+                  elif self.output_mode == "xlsm":
+                      default_name, file_filter = "Documents_Final.xlsm", "Excel Macro-Enabled (*.xlsm);;Excel 2007-365 (*.xlsx)"
+                  else:
+                      default_name, file_filter = "Documents_Final.xlsx", "Excel 2007-365 (*.xlsx);;Excel 97-2003 (*.xls);;Excel Macro-Enabled (*.xlsm)"
+                  out_path, _ = QFileDialog.getSaveFileName(self, self.t.tr("btn.generate"), default_name, file_filter)
+                  if not out_path:
+                      return
+                  ext_mode = "xls97" if out_path.lower().endswith(".xls") else ("xlsm" if out_path.lower().endswith(".xlsm") else self.output_mode)
+                  warns = check_compatibility_warnings(self.active_wb, ext_mode)
+                  if warns:
+                      QMessageBox.warning(self, self.t.tr("msg.warnings_title"), "\n".join(self.t.tr(w) if w.startswith("msg.") else w for w in warns))
+                  self.progress_bar.setMaximum(len(chosen))
+                  self.progress_bar.setValue(0)
+                  self.progress_bar.setVisible(True)
+                  self.btn_generate.setEnabled(False)
+                  self.worker = GenerateWorker(self.active_wb, self.template_sheet, chosen, self.mappings, self.sheet_name_column, out_path)
+                  self.worker.progress.connect(lambda cur, _tot: self.progress_bar.setValue(cur))
+                  self.worker.finished_ok.connect(self._on_generate_done)
+                  self.worker.failed.connect(self._on_generate_failed)
+                  self.worker.start()
+
+              def _on_generate_done(self, count: int, path: str):
+                  self.progress_bar.setVisible(False)
+                  self.btn_generate.setEnabled(True)
+                  QMessageBox.information(self, self.t.tr("app.title"), self.t.tr("msg.generated", path=path, count=count))
+
+              def _on_generate_failed(self, err: str):
+                  self.progress_bar.setVisible(False)
+                  self.btn_generate.setEnabled(True)
+                  QMessageBox.critical(self, self.t.tr("msg.error_title"), f"{self.t.tr('msg.err_save')}\n{err}")
+
+              def _open_print_preview(self):
+                  printer = QPrinter(PRN_HIGH)
+                  preview = QPrintPreviewDialog(printer, self)
+                  preview.paintRequested.connect(self._paint_grid_to_printer)
+                  qt_exec(preview)
+
+              def _paint_grid_to_printer(self, printer: QPrinter):
+                  painter = QPainter(printer)
+                  pixmap = self.editor_grid.grab()
+                  rect = painter.viewport()
+                  size = pixmap.size()
+                  size.scale(rect.size(), AR_KEEP)
+                  painter.setViewport(rect.x(), rect.y(), size.width(), size.height())
+                  painter.setWindow(pixmap.rect())
+                  painter.drawPixmap(0, 0, pixmap)
+                  painter.end()
+
+
+          def main() -> int:
+              app = QApplication(sys.argv)
+              db = LocalDatabase(Path.home() / ".excel_template_studio")
+              lang = db.get_setting("language", "ar")
+              translator = Translator(initial_lang=lang)
+              translator.set_language(lang, app)
+              win = MainWindow(app, db, translator)
+              win.show()
+              return qt_exec(app)
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          '@ | Set-Content -Path "excel_template_studio.py" -Encoding UTF8
+
+      - name: Install dependencies and compile syntax
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-modern.txt
+          python -m py_compile excel_template_studio.py
+
+      - name: Build Windows 10/11 x64 EXE
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --windowed --name ExcelTemplateStudio-Win10-11-x64 excel_template_studio.py
+
+      - name: Package Portable ZIP (Win 10/11 x64)
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\ExcelTemplateStudio-Win10-11-x64\*" -DestinationPath "ExcelTemplateStudio-Win10-11-x64-Portable.zip" -Force
+
+      - name: Compile Setup EXE (Win 10/11 x64)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          @'
+          [Setup]
+          AppName=Excel Template Studio
+          AppVersion=1.0.0
+          DefaultDirName={autopf}\ExcelTemplateStudio
+          DefaultGroupName=Excel Template Studio
+          OutputDir=installer_out
+          OutputBaseFilename=ExcelTemplateStudio-Win10-11-x64-Setup
+          Compression=lzma2
+          SolidCompression=yes
+          ArchitecturesInstallIn64BitMode=x64compatible
+
+          [Files]
+          Source: "dist\ExcelTemplateStudio-Win10-11-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{group}\Excel Template Studio"; Filename: "{app}\ExcelTemplateStudio-Win10-11-x64.exe"
+          Name: "{autodesktop}\Excel Template Studio"; Filename: "{app}\ExcelTemplateStudio-Win10-11-x64.exe"
+
+          [Run]
+          Filename: "{app}\ExcelTemplateStudio-Win10-11-x64.exe"; Description: "Launch Excel Template Studio"; Flags: nowait postinstall skipifsilent
+          '@ | Set-Content -Path "setup.iss" -Encoding UTF8
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "setup.iss"
+
+      - name: Save universal Python script for legacy job
+        uses: actions/upload-artifact@v4
+        with:
+          name: internal-source-script
+          path: excel_template_studio.py
+
+      - name: Upload Win 10/11 x64 Portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExcelTemplateStudio-Win10-11-x64-Portable
+          path: ExcelTemplateStudio-Win10-11-x64-Portable.zip
+
+      - name: Upload Win 10/11 x64 Setup EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExcelTemplateStudio-Win10-11-x64-Setup
+          path: installer_out/ExcelTemplateStudio-Win10-11-x64-Setup.exe
+
+  build-windows-legacy-x86:
+    name: Windows 7 SP1 / 8 / 8.1 / 10 / 11 (Universal 32-bit x86 - PySide2)
+    needs: build-windows-modern-x64
+    runs-on: windows-latest
+    steps:
+      - name: Download shared Python script
+        uses: actions/download-artifact@v4
+        with:
+          name: internal-source-script
+
+      - name: Set up Python 3.8.10 (32-bit x86 for Win 7 SP1+)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.8.10'
+          architecture: 'x86'
+
+      - name: Install PySide2 and legacy-compatible packages
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade "pip<25"
+          pip install "PySide2==5.15.2.1" "openpyxl>=3.0.10,<3.1.3" "xlrd==1.2.0" "xlwt==1.3.0" "Pillow>=9.5.0,<10.5.0" "pyinstaller==5.13.2"
+          python -m py_compile excel_template_studio.py
+
+      - name: Build Universal Windows 7+ x86 EXE
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --windowed --name ExcelTemplateStudio-Win7-8-8.1-10-11-x86 excel_template_studio.py
+
+      - name: Package Portable ZIP (Universal x86)
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\ExcelTemplateStudio-Win7-8-8.1-10-11-x86\*" -DestinationPath "ExcelTemplateStudio-Win7-8-8.1-10-11-x86-Portable.zip" -Force
+
+      - name: Compile Setup EXE (Universal x86)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          @'
+          [Setup]
+          AppName=Excel Template Studio (Universal 32-bit)
+          AppVersion=1.0.0
+          DefaultDirName={pf32}\ExcelTemplateStudio
+          DefaultGroupName=Excel Template Studio
+          OutputDir=installer_out
+          OutputBaseFilename=ExcelTemplateStudio-Win7-8-8.1-10-11-x86-Setup
+          Compression=lzma2
+          SolidCompression=yes
+
+          [Files]
+          Source: "dist\ExcelTemplateStudio-Win7-8-8.1-10-11-x86\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{group}\Excel Template Studio"; Filename: "{app}\ExcelTemplateStudio-Win7-8-8.1-10-11-x86.exe"
+          Name: "{autodesktop}\Excel Template Studio"; Filename: "{app}\ExcelTemplateStudio-Win7-8-8.1-10-11-x86.exe"
+
+          [Run]
+          Filename: "{app}\ExcelTemplateStudio-Win7-8-8.1-10-11-x86.exe"; Description: "Launch Excel Template Studio"; Flags: nowait postinstall skipifsilent
+          '@ | Set-Content -Path "setup-x86.iss" -Encoding UTF8
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "setup-x86.iss"
+
+      - name: Upload Universal x86 Portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExcelTemplateStudio-Win7-8-8.1-10-11-x86-Portable
+          path: ExcelTemplateStudio-Win7-8-8.1-10-11-x86-Portable.zip
+
+      - name: Upload Universal x86 Setup EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExcelTemplateStudio-Win7-8-8.1-10-11-x86-Setup
+          path: installer_out/ExcelTemplateStudio-Win7-8-8.1-10-11-x86-Setup.exe
